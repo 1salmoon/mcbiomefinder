@@ -1,43 +1,148 @@
-name: Build MotionLevi
+name: build-from-zip
 
+# Buka zip source di repo (di folder mana pun), cari sendiri folder proyeknya
+# (yang berisi build.sh + requirements.txt + tool/), lalu build jadi .mcpack.
+# - Kalau ada beberapa zip source, dipakai yang commit-nya paling baru.
+# - Kalau tidak ada zip, dicari proyek biasa (tidak di-zip) di dalam repo.
+# Cara pakai: taruh zip di repo -> Actions -> build-from-zip -> Run workflow
+# -> download artifact .mcpack.
 on:
-  push:
-    branches: [main, master]
   workflow_dispatch:
+    inputs:
+      entity_comp:
+        description: 'NL_ENTITY_DUSK_COMP (0.0 = off ~ 1.0 = penuh)'
+        default: '1.0'
+      subversion:
+        description: 'Sub-version (eg: 46)'
+        default: '1'
+      platform:
+        description: 'Target platform'
+        default: 'android'
+        type: choice
+        options:
+        - android
+        - ios
+        - windows
+        - multiplatform
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ (inputs.platform == 'windows' || inputs.platform == 'multiplatform') && 'windows-2022' || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v4
+    - uses: actions/checkout@v7
+      with:
+        fetch-depth: 0
 
-      - name: Unzip source
-        run: |
-          set -e
-          ZIP=$(ls *.zip | head -n 1)
-          echo "Zip: $ZIP"
-          mkdir -p src_extracted
-          unzip -q "$ZIP" -d src_extracted
-          XMAKE=$(find src_extracted -name xmake.lua -not -path "*/third_party/*" | head -n 1)
-          test -n "$XMAKE"
-          echo "PROJECT_DIR=$(dirname "$XMAKE")" >> "$GITHUB_ENV"
+    - uses: actions/setup-python@v7
+      with:
+        python-version: '3.14'
 
-      - name: Setup xmake
-        uses: xmake-io/github-action-setup-xmake@v1
+    - name: Cari zip source, ekstrak, cari folder proyek
+      shell: bash
+      run: |
+        python - <<'PY'
+        import os, subprocess, sys, zipfile
 
-      - uses: nttld/setup-ndk@v1
-        id: ndk
-        with:
-          ndk-version: r28c
+        SKIP = {".git", "node_modules", "_src", "__MACOSX"}
 
-      - name: Build and package
-        working-directory: ${{ env.PROJECT_DIR }}
-        run: |
-          xmake f -y -p android -a arm64-v8a -m release --ndk=${{ steps.ndk.outputs.ndk-path }}
-          xmake -y
+        def is_proj(d):
+            return all(os.path.exists(os.path.join(d, x)) for x in ("build.sh", "requirements.txt", "tool"))
 
-      - uses: actions/upload-artifact@v4
-        with:
-          name: MotionLevi-levipack
-          path: ${{ env.PROJECT_DIR }}/build/android/arm64-v8a/release/MotionLevi.levipack
-          if-no-files-found: error
+        # 1) kumpulkan zip yang isinya proyek (ada build.sh + requirements.txt)
+        zips = []
+        for root, dirs, files in os.walk("."):
+            dirs[:] = [d for d in dirs if d not in SKIP]
+            for f in files:
+                if not f.lower().endswith(".zip"):
+                    continue
+                p = os.path.join(root, f)
+                try:
+                    names = zipfile.ZipFile(p).namelist()
+                except Exception:
+                    continue
+                if any(n.endswith("build.sh") for n in names) and any(n.endswith("requirements.txt") for n in names):
+                    try:
+                        ct = int(subprocess.check_output(["git", "log", "-1", "--format=%ct", "--", p], text=True).strip() or 0)
+                    except Exception:
+                        ct = 0
+                    zips.append((ct, os.path.getmtime(p), p))
+
+        search_root = "."
+        if zips:
+            zips.sort()
+            z = zips[-1][2]
+            print("Zip source dipakai:", z, "(dari %d kandidat)" % len(zips))
+            os.makedirs("_src", exist_ok=True)
+            zipfile.ZipFile(z).extractall("_src")
+            search_root = "_src"
+        else:
+            print("Tidak ada zip source, mencari proyek biasa di repo")
+
+        # 2) cari folder proyek (paling dangkal)
+        found = []
+        for root, dirs, files in os.walk(search_root):
+            dirs[:] = [d for d in dirs if d not in SKIP or (d == "_src" and search_root == "_src")]
+            if is_proj(root):
+                found.append(root)
+                dirs[:] = []  # tidak perlu turun lebih dalam
+        if not found:
+            print("::error::Folder proyek (build.sh + requirements.txt + tool/) tidak ditemukan. Isi repo:")
+            for r, d, f in os.walk("."):
+                d[:] = [x for x in d if x not in {".git"}]
+                print(r, f[:10])
+            sys.exit(1)
+        found.sort(key=lambda p: p.count(os.sep))
+        proj = os.path.abspath(found[0]).replace("\\", "/")
+        print("Folder proyek:", proj)
+        with open(os.environ["GITHUB_ENV"], "a") as fh:
+            fh.write("PROJECT_DIR=%s\n" % proj)
+        PY
+
+    - uses: actions/cache@v6
+      with:
+        key: env-files-${{ (inputs.platform == 'windows' || inputs.platform == 'multiplatform') && 'win' || 'linux' }}-laz
+        path: ${{ env.PROJECT_DIR }}/tool/data
+
+    - name: Terapkan NL_ENTITY_DUSK_COMP
+      shell: bash
+      working-directory: ${{ env.PROJECT_DIR }}
+      run: |
+        f=src/newb/config.h
+        if grep -q "NL_ENTITY_DUSK_COMP" "$f"; then
+          if [ "${{ inputs.entity_comp }}" = "0" ] || [ "${{ inputs.entity_comp }}" = "0.0" ]; then
+            sed -i -E "s|^(#define NL_ENTITY_DUSK_COMP)|//\1|" "$f"
+          else
+            sed -i -E "s/^(#define NL_ENTITY_DUSK_COMP)[[:space:]]+[^ ]+/\1 ${{ inputs.entity_comp }}/" "$f"
+          fi
+        fi
+        grep -n "NL_ENTITY_DUSK_COMP" "$f" || true
+
+    - name: Install dependencies
+      working-directory: ${{ env.PROJECT_DIR }}
+      run: pip install -r requirements.txt
+
+    - name: Build (Linux)
+      if: ${{ inputs.platform == 'android' || inputs.platform == 'ios' }}
+      working-directory: ${{ env.PROJECT_DIR }}
+      run: |
+        bash build.sh setup
+        bash build.sh pack -p ${{ inputs.platform }} -v ${{ inputs.subversion }} --no-zip
+
+    - name: Build (Windows)
+      if: ${{ inputs.platform == 'windows' || inputs.platform == 'multiplatform' }}
+      working-directory: ${{ env.PROJECT_DIR }}
+      run: |
+        .\build.bat setup
+        .\build.bat pack -p ${{ inputs.platform }} -v ${{ inputs.subversion }} --no-zip
+
+    - name: Zip jadi .mcpack
+      shell: bash
+      working-directory: ${{ env.PROJECT_DIR }}
+      run: |
+        python -c "import shutil; shutil.make_archive('Newb_Iteration_Zeyy-${{ inputs.platform }}', 'zip', 'build/pack-${{ inputs.platform }}')"
+        mv Newb_Iteration_Zeyy-${{ inputs.platform }}.zip Newb_Iteration_Zeyy-${{ inputs.platform }}.mcpack
+
+    - uses: actions/upload-artifact@v4
+      with:
+        name: Newb_Iteration_Zeyy-${{ inputs.platform }}
+        path: ${{ env.PROJECT_DIR }}/Newb_Iteration_Zeyy-${{ inputs.platform }}.mcpack
